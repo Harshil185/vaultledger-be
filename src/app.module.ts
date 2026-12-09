@@ -5,6 +5,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
 import { RedisModule } from './redis/redis.module.js';
 import { AccountsModule } from './accounts/accounts.module.js';
 import { LedgerModule } from './ledger/ledger.module.js';
+import { OutboxModule } from './outbox/outbox.module.js';
 
 @Module({
   imports: [
@@ -13,6 +14,7 @@ import { LedgerModule } from './ledger/ledger.module.js';
     RedisModule,
     AccountsModule,
     LedgerModule,
+    OutboxModule,
   ],
   controllers: [AppController],
 })
