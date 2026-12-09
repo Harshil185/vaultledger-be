@@ -1,0 +1,113 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+enum EntryDirection {
+  DEBIT
+  CREDIT
+}
+
+enum JournalStatus {
+  POSTED
+  REVERSED
+}
+
+enum OutboxStatus {
+  PENDING
+  PUBLISHED
+  DEAD_LETTER
+}
+
+model Account {
+  id            String       @id @default(cuid())
+  code          String       @unique // e.g. "TREASURY_INR", "USER_WALLET_101"
+  name          String
+  currency      String       @default("INR")
+  type          AccountType  @default(LIABILITY)
+  allowNegative Boolean      @default(false) // true only for system/treasury funding accounts
+  balanceMinor  Int          @default(0)     // Stored in paise/cents (integer only, no floats)
+  ledgerLines   LedgerLine[]
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  @@index([currency])
+}
+
+model JournalEntry {
+  id             String        @id @default(cuid())
+  idempotencyKey String        @unique
+  reference      String?
+  description    String
+  currency       String        @default("INR")
+  status         JournalStatus @default(POSTED)
+  reversedById   String?       @unique
+  lines          LedgerLine[]
+  createdAt      DateTime      @default(now())
+
+  @@index([createdAt])
+}
+
+model LedgerLine {
+  id             String         @id @default(cuid())
+  journalEntryId String
+  journalEntry   JournalEntry   @relation(fields: [journalEntryId], references: [id], onDelete: Restrict)
+  accountId      String
+  account        Account        @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  direction      EntryDirection
+  amountMinor    Int            // Always strictly positive (> 0)
+  createdAt      DateTime       @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([journalEntryId])
+}
+
+model IdempotencyRecord {
+  key          String   @id
+  requestHash  String
+  statusCode   Int
+  responseBody Json
+  createdAt    DateTime @default(now())
+}
+
+model OutboxEvent {
+  id            String       @id @default(cuid())
+  aggregateId   String
+  eventType     String       // e.g. "transfer.settled", "transfer.reversed"
+  payload       Json
+  status        OutboxStatus @default(PENDING)
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime     @default(now())
+  lastError     String?
+  publishedAt   DateTime?
+  createdAt     DateTime     @default(now())
+
+  @@index([status, nextAttemptAt])
+}
+
+model WebhookSubscription {
+  id            String   @id @default(cuid())
+  name          String
+  targetUrl     String
+  signingSecret String
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+}
