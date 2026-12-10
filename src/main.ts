@@ -3,6 +3,8 @@ import { ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module.js';
+import * as express from 'express';
+import * as path from 'path';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -27,7 +29,12 @@ async function bootstrap() {
     .build();
 
   const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('docs', app, document);
+  app.use('/assets', express.static(path.join(process.cwd(), 'public')));
+
+  SwaggerModule.setup('docs', app, document, {
+    customSiteTitle: 'VaultLedger API Docs',
+    customfavIcon: '/assets/logo-icon.png',
+  });
 
   const port = Number(process.env.PORT) || 4005;
   await app.listen(port, '0.0.0.0');
