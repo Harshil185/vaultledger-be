@@ -1,132 +1,127 @@
 <p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
+  <img src="./public/banner.png" alt="VaultLedger Banner" width="760" />
 </p>
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+# VaultLedger — ACID Double-Entry Payment Ledger & Transactional Outbox Engine
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+A production-grade financial settlement engine built with **NestJS, PostgreSQL (Neon), Prisma, Upstash Redis, Prometheus, k6, and Docker**. VaultLedger enforces immutable double-entry bookkeeping in integer minor units, eliminates PostgreSQL deadlocks under concurrent transfers via deterministic row-level locking (`SELECT ... FOR UPDATE ORDER BY id ASC`), protects against double-charging with two-layer Redis + PostgreSQL idempotency, dispatches signed webhooks reliably using a `FOR UPDATE SKIP LOCKED` Transactional Outbox relay, and exposes Prometheus `/metrics` plus a SQL Trial-Balance integrity audit.
 
-## Description
+- **Live Interactive API Docs (Swagger):** https://vaultledger-be.onrender.com/docs
+- **Live Trial-Balance Integrity Audit:** https://vaultledger-be.onrender.com/api/transfers/trial-balance
+- **Live Prometheus Metrics:** https://vaultledger-be.onrender.com/metrics
+- **Live Health Check (Postgres + Redis):** https://vaultledger-be.onrender.com/health
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+*(Hosted on Render's free tier — the first request after inactivity may take ~30–50 seconds to cold-start.)*
 
-## Project setup
+---
 
-```bash
-$ npm install
+## Architecture
+
+```mermaid
+flowchart LR
+  Client[Payment Client] -->|POST /api/transfers + Idempotency-Key| API[NestJS Ledger API]
+  API -->|1. Fast Replay + NX Lock| Redis[(Upstash Redis)]
+  API -->|2. SELECT FOR UPDATE ORDER BY id ASC| PG[(Neon PostgreSQL)]
+  subgraph Atomic SQL Transaction
+    PG --> JE[Immutable JournalEntry + 2 LedgerLines]
+    PG --> Bal[Atomic Account balanceMinor Update]
+    PG --> Outbox[OutboxEvent PENDING]
+  end
+  Outbox -->|3. FOR UPDATE SKIP LOCKED| Relay[Outbox Relay Worker]
+  Relay -->|Signed HMAC-SHA256 Webhook| Sub[Downstream Subscribers]
+  API -->|Histograms & Counters| Prom[Prometheus /metrics]
 ```
 
-## Compile and run the project
+---
+
+## Core Engineering Highlights
+
+- **Immutable Double-Entry Accounting (Zero Floats):** All balances and transfers are stored in exact integer minor units (e.g., `50000` paise = `500.00 INR`). Every transfer writes balanced `DEBIT` and `CREDIT` `LedgerLine` rows (`sum(DEBIT) === sum(CREDIT)`). Reversals never mutate history — they post a compensating counter-entry.
+- **Deadlock-Free Concurrency Control:** Account IDs are sorted lexicographically before executing `SELECT ... FOR UPDATE`, guaranteeing simultaneous opposite transfers (`A -> B` and `B -> A`) acquire row locks in identical order with zero PostgreSQL deadlocks.
+- **Two-Layer Stripe-Style Idempotency:** Combines a fast Redis replay cache + `SET NX` in-flight lock with a durable PostgreSQL `IdempotencyRecord` table, hashing request payloads (`SHA-256`) to reject mismatched key reuse with `409 Conflict`.
+- **Transactional Outbox Pattern (`SKIP LOCKED`):** Domain events (`transfer.settled`, `transfer.reversed`) commit inside the exact same SQL transaction as the ledger entries and are dispatched horizontally safely using PostgreSQL `FOR UPDATE SKIP LOCKED` with HMAC-SHA256 signatures and exponential backoff.
+- **Observability & Mathematical Integrity:** Exposes Prometheus `/metrics` (`vaultledger_http_request_duration_seconds`, `vaultledger_transfers_total`, `vaultledger_outbox_pending`) and `GET /api/transfers/trial-balance` to prove `ledgerDriftMinor === 0` at any time.
+
+---
+
+## API Endpoints
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Live Neon PostgreSQL and Upstash Redis health check |
+| `POST` | `/api/accounts` | Create a ledger account (`allowNegative: true` for Treasury) |
+| `GET` | `/api/accounts` | List accounts with minor-unit and formatted balances |
+| `GET` | `/api/accounts/:accountId/statement` | View immutable double-entry ledger lines for an account |
+| `POST` | `/api/transfers` | Execute an ACID transfer (supports `idempotency-key` header) |
+| `POST` | `/api/transfers/:journalEntryId/reverse` | Reverse a transfer via a compensating counter-entry |
+| `GET` | `/api/transfers/trial-balance` | Prove `Total Debits === Total Credits` (`ledgerDriftMinor: 0`) |
+| `POST` | `/api/webhooks` | Register a downstream webhook subscriber |
+| `GET` | `/api/outbox` | Inspect outbox events (`PENDING`, `PUBLISHED`, `DEAD_LETTER`) |
+| `POST` | `/test-webhook` | Built-in test receiver (`?fail=true` simulates outages) |
+| `GET` | `/metrics` | Prometheus exposition metrics (`text/plain`) |
+
+---
+
+## How to Test Live (Zero Setup via Swagger UI)
+
+Open **https://vaultledger-be.onrender.com/docs** and run this 3-minute walkthrough:
+
+### 1. Create Treasury & User Wallet Accounts
+Call **`POST /api/accounts`** twice:
+```json
+{ "code": "TREASURY_INR", "name": "System Treasury", "currency": "INR", "type": "ASSET", "allowNegative": true }
+```
+```json
+{ "code": "WALLET_DEMO", "name": "Demo User Wallet", "currency": "INR", "type": "LIABILITY", "allowNegative": false }
+```
+Copy both returned **`id`** values.
+
+### 2. Test ACID Transfer & Two-Layer Idempotency
+Call **`POST /api/transfers`** with header **`idempotency-key: demo_pay_001`** and body:
+```json
+{
+  "fromAccountId": "<TREASURY_ID>",
+  "toAccountId": "<WALLET_ID>",
+  "amountMinor": 50000,
+  "currency": "INR",
+  "description": "Wallet top-up"
+}
+```
+- **1st call:** returns `201`, `idempotentReplay: false`, wallet balance `50000` (`500.00 INR`).
+- **2nd call (same key & body):** returns `idempotentReplay: true` with the exact same `journalEntryId` (no double charge!).
+- **3rd call (same key, change `amountMinor` to `60000`):** returns **`409 Conflict`** (payload mismatch guard).
+
+### 3. Verify Reversal, Zero-Drift Trial Balance & Prometheus Metrics
+- Call **`POST /api/transfers/{journalEntryId}/reverse`** to post a compensating counter-entry.
+- Call **`GET /api/transfers/trial-balance`** → confirms `"integrityStatus": "BALANCED"`, `"ledgerDriftMinor": 0`, `"sumOfAccountBalancesMinor": 0`.
+- Open **https://vaultledger-be.onrender.com/metrics** to inspect live Prometheus histograms and counters.
+
+---
+
+## Local Setup, Tests & k6 Concurrency Chaos Benchmark
 
 ```bash
-# development
-$ npm run start
+git clone https://github.com/Harshil185/vaultledger-be.git
+cd vaultledger-be
+npm install
+cp .env.example .env
+# Add Neon DATABASE_URL and Upstash REDIS_URL in .env
 
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+npx prisma migrate dev
+npm test
+npm run test:e2e
+npm run start:dev
 ```
 
-## Run tests
-
+### Run the k6 Concurrency Chaos Test (Opposite Transfers)
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+# Fund two accounts (ACC_A and ACC_B), then fire 80 concurrent opposite transfers:
+ACC_A=<id_a> ACC_B=<id_b> k6 run benchmarks/concurrency-chaos.js
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
+### Run Locally with Prometheus (Docker Compose)
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+docker compose up --build
+# API Swagger: http://localhost:4005/docs
+# Prometheus UI: http://localhost:9090
 ```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Observability
-
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
-
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-To add it to this project, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
-
-```bash
-$ npx @nestjs/observe link
-```
-
-It installs `@nestjs/observe`, wires it into `AppModule` and `main.ts`, and writes the app key and secret into `.env`, which every `nest start` script (`start`, `start:dev`, `start:debug`) then loads. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
-
-Or do it by hand:
-
-```bash
-$ npm install @nestjs/observe
-```
-
-Then follow the [setup guide](https://docs.nestjs.com/observability/sdk) - it takes a single import and an app key.
-
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
