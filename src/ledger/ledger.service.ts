@@ -15,6 +15,7 @@ import {
   formatMinorUnits,
 } from './ledger.domain.js';
 import { IdempotencyService } from './idempotency.service.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 
 interface LockedAccountRow {
   id: string;
@@ -29,18 +30,29 @@ export class LedgerService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly idempotency: IdempotencyService,
+    private readonly metrics: MetricsService,
   ) {}
 
-  async executeTransfer(dto: CreateTransferDto, idempotencyKey?: string) {
+async executeTransfer(dto: CreateTransferDto, idempotencyKey?: string) {
+    const currency = dto.currency ?? 'INR';
     const trimmedKey = idempotencyKey?.trim();
-    if (trimmedKey) {
-      return this.idempotency.run(trimmedKey, dto, () =>
-        this.executeTransferCore(dto, trimmedKey),
-      );
+
+    try {
+      const res = trimmedKey
+        ? await this.idempotency.run(trimmedKey, dto, () =>
+            this.executeTransferCore(dto, trimmedKey),
+          )
+        : {
+            ...(await this.executeTransferCore(dto, `auto_${crypto.randomUUID()}`)),
+            idempotentReplay: false,
+          };
+
+      this.metrics.incTransfer(res.idempotentReplay ? 'replayed' : 'settled', currency);
+      return res;
+    } catch (err) {
+      this.metrics.incTransfer('failed', currency);
+      throw err;
     }
-    const autoKey = `auto_${crypto.randomUUID()}`;
-    const result = await this.executeTransferCore(dto, autoKey);
-    return { ...result, idempotentReplay: false };
   }
 
   async executeTransferCore(dto: CreateTransferDto, idempotencyKey?: string) {
@@ -248,6 +260,8 @@ export class LedgerService {
         },
       });
 
+      this.metrics.incTransfer('reversed', original.currency);
+
       return {
         originalJournalEntryId: original.id,
         reversalJournalEntryId: reversal.id,
@@ -255,5 +269,55 @@ export class LedgerService {
         amountMinor: debitLine.amountMinor,
       };
     });
+  }
+
+  async getTrialBalance() {
+    const [lineSums, accountSum, journalCount, accountCount, outboxCounts] =
+      await Promise.all([
+        this.prisma.ledgerLine.groupBy({
+          by: ['direction'],
+          _sum: { amountMinor: true },
+        }),
+        this.prisma.account.aggregate({
+          _sum: { balanceMinor: true },
+        }),
+        this.prisma.journalEntry.count(),
+        this.prisma.account.count(),
+        this.prisma.outboxEvent.groupBy({
+          by: ['status'],
+          _count: { id: true },
+        }),
+      ]);
+
+    const totalDebitsMinor =
+      lineSums.find((r) => r.direction === 'DEBIT')?._sum.amountMinor ?? 0;
+    const totalCreditsMinor =
+      lineSums.find((r) => r.direction === 'CREDIT')?._sum.amountMinor ?? 0;
+    const ledgerDriftMinor = totalDebitsMinor - totalCreditsMinor;
+    const sumOfAccountBalancesMinor = accountSum._sum.balanceMinor ?? 0;
+
+    const isBalanced =
+      ledgerDriftMinor === 0 && sumOfAccountBalancesMinor === 0;
+
+    const outboxSummary: Record<string, number> = {
+      PENDING: 0,
+      PUBLISHED: 0,
+      DEAD_LETTER: 0,
+    };
+    for (const row of outboxCounts) {
+      outboxSummary[row.status] = row._count.id;
+    }
+
+    return {
+      integrityStatus: isBalanced ? 'BALANCED' : 'DRIFT_DETECTED',
+      totalDebitsMinor,
+      totalCreditsMinor,
+      ledgerDriftMinor,
+      sumOfAccountBalancesMinor,
+      journalEntriesCount: journalCount,
+      accountsCount: accountCount,
+      outboxSummary,
+      checkedAt: new Date().toISOString(),
+    };
   }
 }

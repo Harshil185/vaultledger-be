@@ -1,4 +1,4 @@
-import { Body, Controller, Headers, Param, Post } from '@nestjs/common';
+import { Body, Controller, Headers, Param, Post, Get } from '@nestjs/common';
 import {
   ApiCreatedResponse,
   ApiHeader,
@@ -36,6 +36,15 @@ export class LedgerController {
       message: 'Transfer executed successfully',
       data: await this.ledgerService.executeTransfer(dto, idempotencyKey),
     };
+  }
+
+  @Get('trial-balance')
+  @ApiOperation({
+    summary:
+      'Verify global double-entry integrity (Total Debits === Total Credits, zero balance drift)',
+  })
+  getTrialBalance() {
+    return this.ledgerService.getTrialBalance();
   }
 
   @Post(':journalEntryId/reverse')
