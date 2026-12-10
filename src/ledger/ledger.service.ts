@@ -9,7 +9,12 @@ import { Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateTransferDto } from './dto/create-transfer.dto.js';
-import { sortAccountIdsForLock, assertBalancedLines, formatMinorUnits } from './ledger.domain.js';
+import {
+  sortAccountIdsForLock,
+  assertBalancedLines,
+  formatMinorUnits,
+} from './ledger.domain.js';
+import { IdempotencyService } from './idempotency.service.js';
 
 interface LockedAccountRow {
   id: string;
@@ -21,20 +26,48 @@ interface LockedAccountRow {
 
 @Injectable()
 export class LedgerService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly idempotency: IdempotencyService,
+  ) {}
 
   async executeTransfer(dto: CreateTransferDto, idempotencyKey?: string) {
+    const trimmedKey = idempotencyKey?.trim();
+    if (trimmedKey) {
+      return this.idempotency.run(trimmedKey, dto, () =>
+        this.executeTransferCore(dto, trimmedKey),
+      );
+    }
+    const autoKey = `auto_${crypto.randomUUID()}`;
+    const result = await this.executeTransferCore(dto, autoKey);
+    return { ...result, idempotentReplay: false };
+  }
+
+  async executeTransferCore(dto: CreateTransferDto, idempotencyKey?: string) {
     if (dto.fromAccountId === dto.toAccountId) {
-      throw new BadRequestException('fromAccountId and toAccountId must be different');
+      throw new BadRequestException(
+        'fromAccountId and toAccountId must be different',
+      );
     }
 
     const currency = dto.currency ?? 'INR';
     const finalKey = idempotencyKey?.trim() || `auto_${crypto.randomUUID()}`;
-    const sortedIds = sortAccountIdsForLock([dto.fromAccountId, dto.toAccountId]);
+    const sortedIds = sortAccountIdsForLock([
+      dto.fromAccountId,
+      dto.toAccountId,
+    ]);
 
     const lines = [
-      { accountId: dto.fromAccountId, direction: 'DEBIT' as const, amountMinor: dto.amountMinor },
-      { accountId: dto.toAccountId, direction: 'CREDIT' as const, amountMinor: dto.amountMinor },
+      {
+        accountId: dto.fromAccountId,
+        direction: 'DEBIT' as const,
+        amountMinor: dto.amountMinor,
+      },
+      {
+        accountId: dto.toAccountId,
+        direction: 'CREDIT' as const,
+        amountMinor: dto.amountMinor,
+      },
     ];
     assertBalancedLines(lines);
 
@@ -52,8 +85,14 @@ export class LedgerService {
       const fromAcc = byId.get(dto.fromAccountId);
       const toAcc = byId.get(dto.toAccountId);
 
-      if (!fromAcc) throw new NotFoundException(`Source account "${dto.fromAccountId}" not found`);
-      if (!toAcc) throw new NotFoundException(`Destination account "${dto.toAccountId}" not found`);
+      if (!fromAcc)
+        throw new NotFoundException(
+          `Source account "${dto.fromAccountId}" not found`,
+        );
+      if (!toAcc)
+        throw new NotFoundException(
+          `Destination account "${dto.toAccountId}" not found`,
+        );
 
       if (fromAcc.currency !== currency || toAcc.currency !== currency) {
         throw new BadRequestException(
@@ -129,15 +168,22 @@ export class LedgerService {
       });
 
       if (!original) {
-        throw new NotFoundException(`JournalEntry "${journalEntryId}" not found`);
+        throw new NotFoundException(
+          `JournalEntry "${journalEntryId}" not found`,
+        );
       }
       if (original.status === 'REVERSED') {
-        throw new ConflictException(`JournalEntry "${journalEntryId}" is already reversed`);
+        throw new ConflictException(
+          `JournalEntry "${journalEntryId}" is already reversed`,
+        );
       }
 
       const debitLine = original.lines.find((l) => l.direction === 'DEBIT')!;
       const creditLine = original.lines.find((l) => l.direction === 'CREDIT')!;
-      const sortedIds = sortAccountIdsForLock([debitLine.accountId, creditLine.accountId]);
+      const sortedIds = sortAccountIdsForLock([
+        debitLine.accountId,
+        creditLine.accountId,
+      ]);
 
       // Lock accounts in deterministic ascending order
       await tx.$queryRaw`
@@ -149,8 +195,16 @@ export class LedgerService {
 
       // Compensating entry: swap DEBIT <-> CREDIT (never mutate/delete history)
       const reversalLines = [
-        { accountId: creditLine.accountId, direction: 'DEBIT' as const, amountMinor: creditLine.amountMinor },
-        { accountId: debitLine.accountId, direction: 'CREDIT' as const, amountMinor: debitLine.amountMinor },
+        {
+          accountId: creditLine.accountId,
+          direction: 'DEBIT' as const,
+          amountMinor: creditLine.amountMinor,
+        },
+        {
+          accountId: debitLine.accountId,
+          direction: 'CREDIT' as const,
+          amountMinor: debitLine.amountMinor,
+        },
       ];
       assertBalancedLines(reversalLines);
 
