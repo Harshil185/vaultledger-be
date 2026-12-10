@@ -6,6 +6,7 @@ import { RedisModule } from './redis/redis.module.js';
 import { AccountsModule } from './accounts/accounts.module.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { OutboxModule } from './outbox/outbox.module.js';
+import { MetricsModule } from './metrics/metrics.module.js';
 
 @Module({
   imports: [
@@ -15,6 +16,7 @@ import { OutboxModule } from './outbox/outbox.module.js';
     AccountsModule,
     LedgerModule,
     OutboxModule,
+    MetricsModule,
   ],
   controllers: [AppController],
 })
