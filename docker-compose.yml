@@ -1,0 +1,17 @@
+services:
+  vaultledger:
+    build: .
+    ports: 
+      - '4005:4005'
+    env_file:
+      - .env
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/promethues:latest
+    ports:
+      - '9090:9090'
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheuse.yml:ro
+    depends_on:
+      - vaultledger
